@@ -33,10 +33,21 @@ FILE_ROW: dict[str, JsonValue] = {
 }
 
 
-async def _engine(mk: FakeMk) -> tuple[TurnEngine, MemoryTurnStore]:
+async def _engine(mk: FakeMk, *extra: JsonValue) -> tuple[TurnEngine, MemoryTurnStore]:
+    tools = CATALOGUE["tools"]
+    assert isinstance(tools, list)
     store = MemoryTurnStore()
-    await store.save_catalogue(BONFIRE, "telegram", "-100777", CATALOGUE)
+    await store.save_catalogue(BONFIRE, "telegram", "-100777", {**CATALOGUE, "tools": [*tools, *extra]})
     return TurnEngine(mk, store), store
+
+
+def _post(**properties: JsonValue) -> JsonValue:
+    return {
+        "name": "post",
+        "x-side-effect": True,
+        "x-consent": "confirm",
+        "input_schema": {"type": "object", "properties": properties, "required": list(properties)},
+    }
 
 
 async def test_call_admits_an_afforded_verb() -> None:
@@ -284,6 +295,28 @@ async def test_a_phrase_the_kernel_read_as_another_is_not_called() -> None:
 
 
 SECRET = "the-address-of-the-safehouse"
+
+
+async def test_a_call_whose_text_breaks_its_schema_pattern_is_refused_before_it_is_a_step() -> None:
+    mk = FakeMk({"post it": Script(steps=[], partial=True, frames=[frame("post", title=None)])})
+    post = _post(title={"type": "string"}, script={"type": "string", "pattern": r"^\S+$"})
+    engine, store = await _engine(mk, post)
+    view = await engine.begin(BONFIRE, team_turn("post it"))
+    with pytest.raises(Refused) as refused:
+        await engine.call(BONFIRE, view.turn_id, "post", {"title": "Mend the gate", "script": "lint passes and test"})
+    assert (refused.value.why, refused.value.detail) == ("bad_args", r"post: script must match ^\S+$")
+    stored = await store.get_turn(BONFIRE, view.turn_id)
+    assert stored is not None and stored.calls == []
+    called = await engine.call(BONFIRE, view.turn_id, "post", {"title": "Mend the gate", "script": "lint"})
+    assert called.step is not None and called.step.needs_confirmation
+
+
+async def test_a_schema_pattern_python_cannot_compile_is_not_applied() -> None:
+    mk = FakeMk({"post it": Script(steps=[], partial=True, frames=[frame("post")])})
+    engine, _ = await _engine(mk, _post(script={"type": "string", "pattern": r"^\p{L}+$"}))
+    view = await engine.begin(BONFIRE, team_turn("post it"))
+    called = await engine.call(BONFIRE, view.turn_id, "post", {"script": "lint"})
+    assert called.step is not None and called.step.needs_confirmation
 
 
 async def test_every_refused_call_carries_a_reason_class_with_no_value_in_it() -> None:
