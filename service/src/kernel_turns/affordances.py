@@ -171,8 +171,9 @@ def has_staged_draft(rows: Iterable[Mapping[str, JsonValue]], speaker: str) -> b
 
 def missing_args(row: Mapping[str, JsonValue], args: Mapping[str, JsonValue]) -> str | None:
     """Why ``args`` do not type-check against a catalogue tool's ``input_schema`` (an argument its ``properties`` do
-    not declare, a required argument that is missing or not text), or None. An undeclared argument is refused because
-    the effect key covers every argument: the verb would ignore it, and the same call would be a second effect."""
+    not declare, a required argument that is missing or not text, text its property's ``pattern`` does not match), or
+    None. An undeclared argument is refused because the effect key covers every argument: the verb would ignore it, and
+    the same call would be a second effect."""
     schema = row.get("input_schema")
     properties = schema.get("properties") if isinstance(schema, dict) else None
     if isinstance(properties, dict):
@@ -187,6 +188,26 @@ def missing_args(row: Mapping[str, JsonValue], args: Mapping[str, JsonValue]) ->
             return f"{row['name']} needs {name}"
         if not isinstance(args[name], str):
             return f"{row['name']}: {name} must be text"
+    return _unmatched(row, properties if isinstance(properties, dict) else {}, args)
+
+
+def _unmatched(
+    row: Mapping[str, JsonValue], properties: Mapping[str, JsonValue], args: Mapping[str, JsonValue]
+) -> str | None:
+    """The first text argument its property's ``pattern`` does not match, searched anywhere in the text as JSON Schema
+    searches (with Python's ``re``, not ECMA-262); a pattern Python cannot compile (``\\p{L}``, say, valid in ECMA-262) is
+    not applied, so a tool whose schema was written for JavaScript stays callable."""
+    for name, value in args.items():
+        spec = properties.get(name)
+        pattern = spec.get("pattern") if isinstance(spec, dict) else None
+        if not isinstance(pattern, str) or not isinstance(value, str):
+            continue
+        try:
+            matched = re.search(pattern, value) is not None
+        except re.error:
+            continue
+        if not matched:
+            return f"{row['name']}: {name} must match {pattern}"
     return None
 
 
