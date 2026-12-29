@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from kernel_turns import keys
+from kernel_turns.affordances import MAX_PATTERN
 from kernel_turns.mk_client import Refused
 from kernel_turns.models import JsonValue
 from kernel_turns.store import MemoryTurnStore
@@ -311,12 +312,33 @@ async def test_a_call_whose_text_breaks_its_schema_pattern_is_refused_before_it_
     assert called.step is not None and called.step.needs_confirmation
 
 
-async def test_a_schema_pattern_python_cannot_compile_is_not_applied() -> None:
+@pytest.mark.parametrize(
+    ("pattern", "text"),
+    [
+        (r"^\S+$", "lint\n"),  # `$` is the end of the text, not the line before a last newline
+        (r"^\d+$", "\u0663"),  # `\d` is an ASCII digit
+        (r"^(\w+\s?)*$", "a" * 5000 + "!"),  # a backtracking engine never comes back from this one
+    ],
+)
+async def test_a_schema_pattern_is_read_as_json_schema_reads_it(pattern: str, text: str) -> None:
     mk = FakeMk({"post it": Script(steps=[], partial=True, frames=[frame("post")])})
-    engine, _ = await _engine(mk, _post(script={"type": "string", "pattern": r"^\p{L}+$"}))
+    engine, _ = await _engine(mk, _post(script={"type": "string", "pattern": pattern, "description": "One script."}))
+    view = await engine.begin(BONFIRE, team_turn("post it"))
+    with pytest.raises(Refused) as refused:
+        await engine.call(BONFIRE, view.turn_id, "post", {"script": text})
+    assert refused.value.detail == f"post: script must match {pattern} (One script.)"
+
+
+@pytest.mark.parametrize("pattern", [r"^(?!lint)", "x" * (MAX_PATTERN + 1)])
+async def test_a_schema_pattern_that_cannot_be_applied_is_skipped_and_logged(
+    pattern: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    mk = FakeMk({"post it": Script(steps=[], partial=True, frames=[frame("post")])})
+    engine, _ = await _engine(mk, _post(script={"type": "string", "pattern": pattern}))
     view = await engine.begin(BONFIRE, team_turn("post it"))
     called = await engine.call(BONFIRE, view.turn_id, "post", {"script": "lint"})
     assert called.step is not None and called.step.needs_confirmation
+    assert "pattern_skipped: tool=post arg=script" in caplog.text and "lint" not in caplog.text
 
 
 async def test_every_refused_call_carries_a_reason_class_with_no_value_in_it() -> None:

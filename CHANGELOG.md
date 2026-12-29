@@ -54,4 +54,5 @@ that make memory-kernel a person's own Hermes memory and turn reader.
 - The turn service's dependencies are pinned in `service/constraints.txt` (made by `scripts/service_constraints.py`):
   CI tests with those pins and the local image installs them.
 - A call whose text does not match the `pattern` its tool's `input_schema` declares is refused (`bad_args`) before it
-  is a step. A pattern Python cannot compile is not applied, so a tool written for JavaScript stays callable.
+  is a step. Patterns are matched with RE2 (`google-re2`), so none can hold the service up. One RE2 cannot apply (a
+  lookaround, a backreference, over 1000 characters) is skipped with a log line, and the tool stays callable.
