@@ -367,3 +367,31 @@ async def test_every_refused_call_carries_a_reason_class_with_no_value_in_it() -
     with pytest.raises(Refused) as refused:
         await engine.call(BONFIRE, view.turn_id, "file.d3.0", {"X": SECRET})
     assert SECRET in refused.value.detail  # the sentence for the model holds it, so the log never takes the sentence
+
+
+async def test_a_phrase_step_whose_text_breaks_its_schema_pattern_ends_the_phrase_before_it_runs() -> None:
+    """The steps the kernel plans are held to the pattern the model's calls are, the first and any after it."""
+    bad: dict[str, JsonValue] = {"script": "lint && test"}
+    mk = FakeMk(
+        {
+            "triage JUJ-3": Script(steps=[], partial=True, frames=[frame("triage.d2.0", "phrase")]),
+            "triage JUJ-3 for me": Script(steps=[("post", bad)], phrase="triage.d2.0"),
+            "triage JUJ-4 for me": Script(steps=[("take", {"ticket": "JUJ-4"}), ("post", bad)], phrase="triage.d2.0"),
+        }
+    )
+    mk.rows = [TRIAGE_ROW]
+    engine, store = await _engine(mk, _post(script={"type": "string", "pattern": r"^\S+$"}))
+    view = await engine.begin(BONFIRE, team_turn("triage JUJ-3"))
+
+    first = await engine.call(BONFIRE, view.turn_id, "triage.d2.0", {"X": "JUJ-3"})
+    assert first.turn_id is not None and first.step is None
+    ended = await engine.get(BONFIRE, first.turn_id)
+    assert (ended.status, ended.pending, ended.repair) == ("repair", None, r"post: script must match ^\S+$")
+
+    second = await engine.call(BONFIRE, view.turn_id, "triage.d2.0", {"X": "JUJ-4"})
+    assert second.turn_id is not None and second.step is not None and second.step.tool == "take"
+    ended = await engine.report(BONFIRE, second.turn_id, second.step.step_id, "committed", value="taken")
+    assert (ended.status, ended.pending, ended.repair) == ("repair", None, r"post: script must match ^\S+$")
+    assert [r.tool for r in await store.ledger(BONFIRE, second.turn_id)] == ["take"]
+    stored = await store.get_turn(BONFIRE, second.turn_id)
+    assert stored is not None and [s.tool for s in stored.issued] == ["take"]
