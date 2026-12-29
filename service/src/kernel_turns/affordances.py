@@ -15,8 +15,11 @@ frames that nothing has run for yet. ``render_form`` fills a taught phrase's for
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable, Mapping
+
+import re2
 
 from kernel_turns import keys
 from kernel_turns.models import (
@@ -31,6 +34,8 @@ from kernel_turns.models import (
     UnreadSetting,
 )
 
+log = logging.getLogger(__name__)
+
 TEACH = "teach_phrase"
 CONFIRM = "confirm_phrase"
 #: the catalogue tool that is a pause for the agent's own work (answered with phrase_continue), never a native tool
@@ -42,6 +47,10 @@ NO = "no"
 OFFER = "offer"
 #: the most context frames the kernel's plan route takes
 MAX_CONTEXT = 8
+#: the longest schema pattern applied: compiling deeply nested groups takes time that grows with the square of it
+MAX_PATTERN = 1000
+_RE2 = re2.Options()
+_RE2.log_errors = False
 _SLOT = re.compile(r"\{([^{}]*)\}")
 
 
@@ -171,8 +180,9 @@ def has_staged_draft(rows: Iterable[Mapping[str, JsonValue]], speaker: str) -> b
 
 def missing_args(row: Mapping[str, JsonValue], args: Mapping[str, JsonValue]) -> str | None:
     """Why ``args`` do not type-check against a catalogue tool's ``input_schema`` (an argument its ``properties`` do
-    not declare, a required argument that is missing or not text), or None. An undeclared argument is refused because
-    the effect key covers every argument: the verb would ignore it, and the same call would be a second effect."""
+    not declare, a required argument that is missing or not text, text its property's ``pattern`` does not match), or
+    None. An undeclared argument is refused because the effect key covers every argument: the verb would ignore it, and
+    the same call would be a second effect."""
     schema = row.get("input_schema")
     properties = schema.get("properties") if isinstance(schema, dict) else None
     if isinstance(properties, dict):
@@ -187,6 +197,32 @@ def missing_args(row: Mapping[str, JsonValue], args: Mapping[str, JsonValue]) ->
             return f"{row['name']} needs {name}"
         if not isinstance(args[name], str):
             return f"{row['name']}: {name} must be text"
+    return unmatched(row, args)
+
+
+def unmatched(row: Mapping[str, JsonValue], args: Mapping[str, JsonValue]) -> str | None:
+    """Why a text argument does not match the ``pattern`` its property declares, searched anywhere in the text as JSON
+    Schema searches; None when every one matches. RE2 does the matching: its time grows with the text and never
+    explodes, and its ``$`` and ``\\d`` read as ECMA-262's do (its ``\\s`` is ASCII only). A pattern it cannot apply (a
+    lookaround, a backreference, one over ``MAX_PATTERN``) is skipped and logged, so the tool stays callable."""
+    schema = row.get("input_schema")
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    for name, value in args.items():
+        spec = properties.get(name) if isinstance(properties, dict) else None
+        pattern = spec.get("pattern") if isinstance(spec, dict) else None
+        if not isinstance(spec, dict) or not isinstance(pattern, str) or not isinstance(value, str):
+            continue
+        try:
+            if len(pattern) > MAX_PATTERN:
+                raise ValueError(f"over {MAX_PATTERN} characters")
+            matched = re2.compile(pattern, _RE2).search(value) is not None
+        except (re2.error, ValueError) as exc:  # a ValueError too: text UTF-8 cannot hold (a lone surrogate)
+            log.warning("kernel_turns.pattern_skipped: tool=%s arg=%s (%s)", row["name"], name, type(exc).__name__)
+            continue
+        if not matched:
+            said = spec.get("description")
+            hint = f" ({said.strip()})" if isinstance(said, str) and said.strip() else ""
+            return f"{row['name']}: {name} must match {pattern}{hint}"
     return None
 
 

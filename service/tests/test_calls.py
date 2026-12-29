@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from kernel_turns import keys
+from kernel_turns.affordances import MAX_PATTERN
 from kernel_turns.mk_client import Refused
 from kernel_turns.models import JsonValue
 from kernel_turns.store import MemoryTurnStore
@@ -33,10 +34,21 @@ FILE_ROW: dict[str, JsonValue] = {
 }
 
 
-async def _engine(mk: FakeMk) -> tuple[TurnEngine, MemoryTurnStore]:
+async def _engine(mk: FakeMk, *extra: JsonValue) -> tuple[TurnEngine, MemoryTurnStore]:
+    tools = CATALOGUE["tools"]
+    assert isinstance(tools, list)
     store = MemoryTurnStore()
-    await store.save_catalogue(BONFIRE, "telegram", "-100777", CATALOGUE)
+    await store.save_catalogue(BONFIRE, "telegram", "-100777", {**CATALOGUE, "tools": [*tools, *extra]})
     return TurnEngine(mk, store), store
+
+
+def _post(**properties: JsonValue) -> JsonValue:
+    return {
+        "name": "post",
+        "x-side-effect": True,
+        "x-consent": "confirm",
+        "input_schema": {"type": "object", "properties": properties, "required": list(properties)},
+    }
 
 
 async def test_call_admits_an_afforded_verb() -> None:
@@ -286,6 +298,49 @@ async def test_a_phrase_the_kernel_read_as_another_is_not_called() -> None:
 SECRET = "the-address-of-the-safehouse"
 
 
+async def test_a_call_whose_text_breaks_its_schema_pattern_is_refused_before_it_is_a_step() -> None:
+    mk = FakeMk({"post it": Script(steps=[], partial=True, frames=[frame("post", title=None)])})
+    post = _post(title={"type": "string"}, script={"type": "string", "pattern": r"^\S+$"})
+    engine, store = await _engine(mk, post)
+    view = await engine.begin(BONFIRE, team_turn("post it"))
+    with pytest.raises(Refused) as refused:
+        await engine.call(BONFIRE, view.turn_id, "post", {"title": "Mend the gate", "script": "lint passes and test"})
+    assert (refused.value.why, refused.value.detail) == ("bad_args", r"post: script must match ^\S+$")
+    stored = await store.get_turn(BONFIRE, view.turn_id)
+    assert stored is not None and stored.calls == []
+    called = await engine.call(BONFIRE, view.turn_id, "post", {"title": "Mend the gate", "script": "lint"})
+    assert called.step is not None and called.step.needs_confirmation
+
+
+@pytest.mark.parametrize(
+    ("pattern", "text"),
+    [
+        (r"^\S+$", "lint\n"),  # `$` is the end of the text, not the line before a last newline
+        (r"^\d+$", "\u0663"),  # `\d` is an ASCII digit
+        (r"^(\w+\s?)*$", "a" * 5000 + "!"),  # a backtracking engine never comes back from this one
+    ],
+)
+async def test_a_schema_pattern_is_read_as_json_schema_reads_it(pattern: str, text: str) -> None:
+    mk = FakeMk({"post it": Script(steps=[], partial=True, frames=[frame("post")])})
+    engine, _ = await _engine(mk, _post(script={"type": "string", "pattern": pattern, "description": "One script."}))
+    view = await engine.begin(BONFIRE, team_turn("post it"))
+    with pytest.raises(Refused) as refused:
+        await engine.call(BONFIRE, view.turn_id, "post", {"script": text})
+    assert refused.value.detail == f"post: script must match {pattern} (One script.)"
+
+
+@pytest.mark.parametrize("pattern", [r"^(?!lint)", "x" * (MAX_PATTERN + 1)])
+async def test_a_schema_pattern_that_cannot_be_applied_is_skipped_and_logged(
+    pattern: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    mk = FakeMk({"post it": Script(steps=[], partial=True, frames=[frame("post")])})
+    engine, _ = await _engine(mk, _post(script={"type": "string", "pattern": pattern}))
+    view = await engine.begin(BONFIRE, team_turn("post it"))
+    called = await engine.call(BONFIRE, view.turn_id, "post", {"script": "lint"})
+    assert called.step is not None and called.step.needs_confirmation
+    assert "pattern_skipped: tool=post arg=script" in caplog.text and "lint" not in caplog.text
+
+
 async def test_every_refused_call_carries_a_reason_class_with_no_value_in_it() -> None:
     mk = FakeMk(
         {
@@ -312,3 +367,31 @@ async def test_every_refused_call_carries_a_reason_class_with_no_value_in_it() -
     with pytest.raises(Refused) as refused:
         await engine.call(BONFIRE, view.turn_id, "file.d3.0", {"X": SECRET})
     assert SECRET in refused.value.detail  # the sentence for the model holds it, so the log never takes the sentence
+
+
+async def test_a_phrase_step_whose_text_breaks_its_schema_pattern_ends_the_phrase_before_it_runs() -> None:
+    """The steps the kernel plans are held to the pattern the model's calls are, the first and any after it."""
+    bad: dict[str, JsonValue] = {"script": "lint && test"}
+    mk = FakeMk(
+        {
+            "triage JUJ-3": Script(steps=[], partial=True, frames=[frame("triage.d2.0", "phrase")]),
+            "triage JUJ-3 for me": Script(steps=[("post", bad)], phrase="triage.d2.0"),
+            "triage JUJ-4 for me": Script(steps=[("take", {"ticket": "JUJ-4"}), ("post", bad)], phrase="triage.d2.0"),
+        }
+    )
+    mk.rows = [TRIAGE_ROW]
+    engine, store = await _engine(mk, _post(script={"type": "string", "pattern": r"^\S+$"}))
+    view = await engine.begin(BONFIRE, team_turn("triage JUJ-3"))
+
+    first = await engine.call(BONFIRE, view.turn_id, "triage.d2.0", {"X": "JUJ-3"})
+    assert first.turn_id is not None and first.step is None
+    ended = await engine.get(BONFIRE, first.turn_id)
+    assert (ended.status, ended.pending, ended.repair) == ("repair", None, r"post: script must match ^\S+$")
+
+    second = await engine.call(BONFIRE, view.turn_id, "triage.d2.0", {"X": "JUJ-4"})
+    assert second.turn_id is not None and second.step is not None and second.step.tool == "take"
+    ended = await engine.report(BONFIRE, second.turn_id, second.step.step_id, "committed", value="taken")
+    assert (ended.status, ended.pending, ended.repair) == ("repair", None, r"post: script must match ^\S+$")
+    assert [r.tool for r in await store.ledger(BONFIRE, second.turn_id)] == ["take"]
+    stored = await store.get_turn(BONFIRE, second.turn_id)
+    assert stored is not None and [s.tool for s in stored.issued] == ["take"]

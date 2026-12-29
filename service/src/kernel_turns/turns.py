@@ -11,7 +11,7 @@ bonfire first: a turn of another bonfire is unknown, as if it did not exist. The
 * ``licensed``: a program holds the turn, and the one pending step is the only step that may run. A licensed turn may
   have no pending step while the kernel has not taken its last report (out of reach): a ``get`` or ``begin`` re-plans it.
 * ``answered`` (the program named no tool), ``done`` (a program that names tools ran to its end), ``repair`` (the
-  kernel could not run it, or a step's verdict ended it).
+  kernel could not run it, a step's verdict ended it, or its next step's text breaks its tool's schema ``pattern``).
 
 ``report`` writes the ledger row FIRST (built from the stored pending step, never from what the adapter sent), then
 resumes the kernel's plan. A ``committed`` report whose plan is gone (``PlanGone`` or ``Refused``) re-plans with
@@ -58,6 +58,8 @@ from kernel_turns.affordances import (
     offer_reply,
     open_frames,
     reply_of,
+    tool_row,
+    unmatched,
     with_offer,
 )
 from kernel_turns.calls import FINISHED, CallsMixin
@@ -343,7 +345,7 @@ class TurnEngine(CallsMixin):
                 else:
                     turn = await self._settle(before, self._ended_here(turn, row, exc), verdict)
             else:
-                applied = self._apply(turn, plan, await self._store.ledger(bonfire_id, turn_id))
+                applied = await self._apply(turn, plan, await self._store.ledger(bonfire_id, turn_id))
                 turn = await self._settle(before, applied, verdict)
             return self._view(turn, group_of(bonfire_id, turn.platform, turn.group))
 
@@ -398,7 +400,7 @@ class TurnEngine(CallsMixin):
             except (PlanGone, Refused):  # the plan is gone, or never heard of the failure: plan it again
                 turn = await self._plan(turn, ledger)
             else:
-                turn = await self._settle(turn.status, self._apply(turn, plan, ledger), None)
+                turn = await self._settle(turn.status, await self._apply(turn, plan, ledger), None)
             return self._view(turn, group_of(bonfire_id, turn.platform, turn.group))
 
     # -- planning ----------------------------------------------------------------------------------------------------
@@ -475,7 +477,7 @@ class TurnEngine(CallsMixin):
             turn = self._unread_or_held(turn, "; ".join(diagnostics(plan)) or "the kernel did not read the turn now")
             await self._store.save_turn(turn)
             return turn
-        return await self._settle(before, await self._afforded(self._apply(turn, plan, ledger)), None)
+        return await self._settle(before, await self._afforded(await self._apply(turn, plan, ledger)), None)
 
     # -- affordances -------------------------------------------------------------------------------------------------
 
@@ -534,8 +536,9 @@ class TurnEngine(CallsMixin):
             return turn.model_copy(update={"pending": None, "problems": [why]})
         return turn.model_copy(update={"status": "unread", "pending": None, "problems": [why]})
 
-    def _apply(self, turn: TurnRecord, plan: dict[str, JsonValue], ledger: list[LedgerRow]) -> TurnRecord:
-        """``turn`` as the kernel's ``plan`` leaves it (not saved)."""
+    async def _apply(self, turn: TurnRecord, plan: dict[str, JsonValue], ledger: list[LedgerRow]) -> TurnRecord:
+        """``turn`` as the kernel's ``plan`` leaves it (not saved). A step whose text does not match its tool's schema
+        ``pattern`` is not issued: the turn ends as a repair that says so, as the model's own call is refused."""
         kernel_status = plan.get("status")
         licence = licence_of(plan)
         pending: PendingStep | None = None
@@ -550,18 +553,25 @@ class TurnEngine(CallsMixin):
                 status, problems = "repair", [*problems, "the kernel issued no readable tool step"]
             else:
                 tool, args, step_id, needs_confirmation = step
-                canon = keys.canonical(args)
-                occurrence = sum(
-                    1 for r in ledger if r.verdict == "committed" and r.tool == tool and keys.canonical(r.args) == canon
-                )
-                pending = PendingStep(
-                    step_id=step_id,
-                    tool=tool,
-                    args=args,
-                    effect_key=keys.effect_key(turn.turn_id, tool, args, occurrence),
-                    needs_confirmation=needs_confirmation,
-                )
-                status = "licensed"
+                row = tool_row(await self._catalogue(turn), tool)
+                problem = unmatched(row, args) if row is not None else None
+                if problem is not None:
+                    status, problems = "repair", [*problems, problem]
+                else:
+                    canon = keys.canonical(args)
+                    occurrence = sum(
+                        1
+                        for r in ledger
+                        if r.verdict == "committed" and r.tool == tool and keys.canonical(r.args) == canon
+                    )
+                    pending = PendingStep(
+                        step_id=step_id,
+                        tool=tool,
+                        args=args,
+                        effect_key=keys.effect_key(turn.turn_id, tool, args, occurrence),
+                        needs_confirmation=needs_confirmation,
+                    )
+                    status = "licensed"
         elif kernel_status == "answered":
             status = "done" if licence else "answered"
         elif kernel_status == "repair" and turn.parent is None:

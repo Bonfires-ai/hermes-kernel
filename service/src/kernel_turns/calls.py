@@ -7,7 +7,8 @@ phrase's form and begins it as a child turn, which runs the kernel's own loop; a
 already begun is that child again, however its args were spelled. A repeat of an earlier call with the same args is
 answered from that call BEFORE the affordance gate: a message delivered again may read differently, and the first result
 still stands. Refused (409) with a sentence the model can say: not afforded, unknown, an argument
-undeclared, missing or not text, a slot with no value, a phrase the kernel did not read as the called phrase.
+undeclared, missing, not text or not matching its schema's pattern, a slot with no value, a phrase the kernel did not
+read as the called phrase.
 """
 
 from __future__ import annotations

@@ -10,6 +10,7 @@ dependencies = [
     "pydantic>=2.13.0",
     "pydantic-settings>=2.6.0",
     "pymongo>=4.13",
+    "google-re2>=1.1.20251105",
 ]
 
 [project.optional-dependencies]

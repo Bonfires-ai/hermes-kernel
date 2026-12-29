@@ -53,3 +53,7 @@ that make memory-kernel a person's own Hermes memory and turn reader.
   messages (the plugin's batch) and a conversation id at most 512 characters (what the hosted builder takes).
 - The turn service's dependencies are pinned in `service/constraints.txt` (made by `scripts/service_constraints.py`):
   CI tests with those pins and the local image installs them.
+- A call whose text does not match the `pattern` its tool's `input_schema` declares is refused (`bad_args`) before it
+  is a step. Patterns are matched with RE2 (`google-re2`), so none can hold the service up. One RE2 cannot apply (a
+  lookaround, a backreference, over 1000 characters) is skipped with a log line, and the tool stays callable.
+- A phrase's step is held to the same `pattern`: one that breaks it is not issued, and the phrase ends there, saying so.
